@@ -222,9 +222,6 @@ export async function generateInvoicePDF(
 
   const isCancelled = invoice.status === 'cancelled';
 
-  // TEMP DEBUG — verify the override fields reach the PDF generator
-  console.log('[pdfGenerator] vat_override =', invoice.vat_override, '| vat_exception_text =', invoice.vat_exception_text, '| vat_amount =', invoice.vat_amount, '| total =', invoice.total);
-
   // A manual 0% override (like reverse charge) means no VAT: amount 0, total = subtotal.
   const vatZeroed = invoice.vat_override === true;
   const displaySubtotal = isCancelled ? 0 : invoice.subtotal;

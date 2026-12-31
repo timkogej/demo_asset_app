@@ -747,13 +747,13 @@ function ClientRemindersPanel({ clientId, clientName, onClose }: {
                         </span>
                       </td>
                       <td className="table-cell">
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1" title={r.email_status === 'failed' ? r.notes ?? undefined : undefined}>
                           <ReminderStatusIcon status={r.email_status} />
                           <span className="text-text-muted">{r.email_status === 'sent' ? '✓' : r.email_status === 'failed' ? '✗' : '…'}</span>
                         </div>
                       </td>
                       <td className="table-cell">
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1" title={r.sms_status === 'failed' ? r.notes ?? undefined : undefined}>
                           <ReminderStatusIcon status={r.sms_status} />
                           <span className="text-text-muted">{r.sms_status === 'sent' ? '✓' : r.sms_status === 'failed' ? '✗' : '…'}</span>
                         </div>

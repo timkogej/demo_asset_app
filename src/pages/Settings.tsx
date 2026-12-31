@@ -28,8 +28,6 @@ type SectionKey = 'company' | 'banking' | 'invoices' | 'email' | 'templates' | '
 
 const COUNTRIES = ['SI', 'IT', 'HR', 'DE', 'AT', 'FR', 'HU', 'RO', 'SK', 'CZ', 'CH', 'SM'];
 
-const EXPORT_YEARS = [2024, 2025, 2026];
-
 const EXPORT_MONTHS: Record<Language, string[]> = {
   sl: ['Januar', 'Februar', 'Marec', 'April', 'Maj', 'Junij', 'Julij', 'Avgust', 'September', 'Oktober', 'November', 'December'],
   it: ['Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno', 'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre'],
@@ -204,6 +202,7 @@ export default function Settings({ t, language }: SettingsProps) {
   const now = new Date();
   const [exportMonth, setExportMonth] = useState<number>(now.getMonth() + 1);
   const [exportYear, setExportYear] = useState<number>(now.getFullYear());
+  const exportYears = [-2, -1, 0, 1].map((offset) => now.getFullYear() + offset);
   const [exportingPartners, setExportingPartners] = useState(false);
   const [exportingInvoices, setExportingInvoices] = useState(false);
 
@@ -552,8 +551,7 @@ export default function Settings({ t, language }: SettingsProps) {
         .from('invoices')
         .select('client_id, client:clients(id, company_name, company_name_additional, address, city, postal_code, country, tax_number)')
         .eq('billing_month', exportMonth)
-        .eq('billing_year_check', exportYear)
-        .neq('status', 'cancelled');
+        .eq('billing_year_check', exportYear);
       if (error) throw error;
 
       type PartnerQueryRow = {
@@ -1724,7 +1722,7 @@ export default function Settings({ t, language }: SettingsProps) {
                       value={exportYear}
                       onChange={(e) => setExportYear(parseInt(e.target.value, 10))}
                     >
-                      {EXPORT_YEARS.map((y) => (
+                      {exportYears.map((y) => (
                         <option key={y} value={y}>{y}</option>
                       ))}
                     </select>

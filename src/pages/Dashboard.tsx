@@ -8,6 +8,8 @@ import { getSettings } from '../lib/settings';
 import { clientDisplayName } from '../lib/clientHelpers';
 import KpiCard from '../components/ui/KpiCard';
 import Badge from '../components/ui/Badge';
+import { useActionLock } from '../hooks/useActionLock';
+import { markMonthlyGenStarted, monthlyGenLockRemaining } from '../lib/monthlyGenLock';
 import type { Vehicle, InvoiceRecord, Language } from '../types';
 
 interface DashboardProps {
@@ -121,6 +123,7 @@ export default function Dashboard({ t }: DashboardProps) {
   } | null>(null);
   const [genMonth, setGenMonth] = useState(() => new Date().getMonth() + 1);
   const [genYear, setGenYear] = useState(() => new Date().getFullYear());
+  const { withLock: withMonthlyGenLock } = useActionLock();
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -152,6 +155,15 @@ export default function Dashboard({ t }: DashboardProps) {
     fetchData();
   }, [fetchData]);
 
+  // Keep the button locked if generation was started elsewhere less than a minute ago
+  useEffect(() => {
+    const remaining = monthlyGenLockRemaining();
+    if (remaining === 0) return;
+    setGenerating(true);
+    const timer = setTimeout(() => setGenerating(false), remaining);
+    return () => clearTimeout(timer);
+  }, []);
+
   const activeVehicles = vehicles.filter((v) => v.status === 'active');
   const now = new Date();
   const currentMonth = now.getMonth() + 1;
@@ -176,46 +188,62 @@ export default function Dashboard({ t }: DashboardProps) {
       toast.error(t('inv.webhook_not_configured'));
       return;
     }
+    // Refresh defaults on open, the tab may have been left open since last month/year
+    setGenMonth(new Date().getMonth() + 1);
+    setGenYear(new Date().getFullYear());
     setShowMonthlyConfirm(true);
   }
 
   async function executeMonthlyGeneration() {
-    setGenerating(true);
-    const settings = await getSettings();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
-    try {
-      const response = await fetch(settings.n8n_monthly_webhook_url!, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ month: genMonth, year: genYear, triggered_by: 'App' }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (!response.ok) throw new Error(`Webhook error: ${response.status}`);
-      const result = await response.json();
-      setShowMonthlyConfirm(false);
-      setGenerationResult({
-        created: result.created || 0,
-        skipped: result.skipped || 0,
-        errors: result.errors || 0,
-        period: result.period || `${MONTHS_IT[genMonth - 1]} ${genYear}`,
-      });
-      setShowResultModal(true);
-      await fetchData();
-    } catch (err: unknown) {
-      clearTimeout(timeoutId);
-      if (err instanceof Error && err.name === 'AbortError') {
-        toast.error(
-          'Generiranje traja dlje kot pričakovano. Preveri stran Računi čez minuto. / ' +
-          'La generazione sta impiegando più tempo del previsto. Controlla la pagina Fatture tra un minuto.'
-        );
-      } else {
-        toast.error(t('error.generate_failed'));
+    await withMonthlyGenLock(async () => {
+      if (monthlyGenLockRemaining() > 0) {
+        toast.error(t('inv.generate_in_progress'));
+        return;
       }
-    } finally {
-      setGenerating(false);
-    }
+      markMonthlyGenStarted();
+      const startedAt = Date.now();
+      setGenerating(true);
+      const settings = await getSettings();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 60000);
+      try {
+        const response = await fetch(settings.n8n_monthly_webhook_url!, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ month: genMonth, year: genYear, triggered_by: 'App' }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (!response.ok) throw new Error(`Webhook error: ${response.status}`);
+        const result = await response.json();
+        setShowMonthlyConfirm(false);
+        setGenerationResult({
+          created: result.created || 0,
+          skipped: result.skipped || 0,
+          errors: result.errors || 0,
+          period: result.period || `${MONTHS_IT[genMonth - 1]} ${genYear}`,
+        });
+        setShowResultModal(true);
+        await fetchData();
+      } catch (err: unknown) {
+        clearTimeout(timeoutId);
+        if (err instanceof Error && err.name === 'AbortError') {
+          toast.error(
+            'Generiranje traja dlje kot pričakovano. Preveri stran Računi čez minuto. / ' +
+            'La generazione sta impiegando più tempo del previsto. Controlla la pagina Fatture tra un minuto.'
+          );
+        } else {
+          toast.error(t('error.generate_failed'));
+        }
+      } finally {
+        const elapsed = Date.now() - startedAt;
+        const minLockMs = 60000;
+        if (elapsed < minLockMs) {
+          await new Promise((resolve) => setTimeout(resolve, minLockMs - elapsed));
+        }
+        setGenerating(false);
+      }
+    });
   }
 
   return (

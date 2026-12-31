@@ -9,7 +9,9 @@ import { supabase } from '../lib/supabase';
 import { getSettings } from '../lib/settings';
 import { clientDisplayName } from '../lib/clientHelpers';
 import { useAuth } from '../context/AuthContext';
-import { checkVies, shouldUseReverseCharge } from '../lib/vies';
+import { checkVies, isEuCountry, shouldUseReverseCharge } from '../lib/vies';
+import { recalculateInvoiceStatus } from '../lib/invoiceStatus';
+import { markMonthlyGenStarted, monthlyGenLockRemaining } from '../lib/monthlyGenLock';
 import {
   calculateInvoiceTotals,
   formatCurrency,
@@ -18,11 +20,12 @@ import {
   getItalianMonth,
 } from '../lib/invoiceCalculations';
 import { generateInvoicePDF } from '../lib/pdfGenerator';
-import { VAT_EXCEPTION_TEXTS, VAT_EXCEPTION_CUSTOM_ID, findVatExceptionByFull } from '../lib/constants';
+import { VAT_EXCEPTION_TEXTS, VAT_EXCEPTION_CUSTOM_ID, VAT_EXCEPTION_NONE_ID, findVatExceptionByFull } from '../lib/constants';
 import { resolveVariables, resolveUnitPrice } from '../lib/invoiceVariables';
 import ReminderConfirmModal, { REMINDER_LEVEL_NAMES, REMINDER_BUTTON_COLORS } from '../components/reminders/ReminderConfirmModal';
 import ReminderHistoryPopover from '../components/reminders/ReminderHistoryPopover';
 import { useSendReminder } from '../hooks/useReminders';
+import { useActionLock } from '../hooks/useActionLock';
 import Select from '../components/ui/Select';
 import type {
   Language, InvoiceRecord, InvoiceStatus, InvoiceType,
@@ -99,6 +102,41 @@ interface FormItem {
   unit_price: number;
   line_type: 'item' | 'text' | 'space' | 'subtotal';
   show_translation: boolean;
+  // Client-side only marker (not persisted) — identifies the two auto-generated
+  // vehicle lines (name + plate) on non-monthly-rent invoices, so they get
+  // replaced rather than duplicated when the vehicle changes.
+  isAutoVehicleLine?: boolean;
+}
+
+// Vehicle name + "TARGA {plate}" lines auto-prepended to non-monthly-rent
+// invoices (monthly_rent gets the vehicle from its template instead).
+function buildVehicleLines(vehicle: Vehicle): FormItem[] {
+  const lines: FormItem[] = [];
+  if (vehicle.vehicle_name) {
+    lines.push({
+      id: newItemId(),
+      code: '',
+      description: vehicle.vehicle_name,
+      quantity: 1,
+      unit_price: 0,
+      line_type: 'text',
+      show_translation: true,
+      isAutoVehicleLine: true,
+    });
+  }
+  if (vehicle.registration_number) {
+    lines.push({
+      id: newItemId(),
+      code: '',
+      description: `TARGA ${vehicle.registration_number}`,
+      quantity: 1,
+      unit_price: 0,
+      line_type: 'text',
+      show_translation: true,
+      isAutoVehicleLine: true,
+    });
+  }
+  return lines;
 }
 
 interface FormSchedule {
@@ -115,16 +153,32 @@ interface ManualForm {
   clientId: string;
   vehicleId: string;
   isReverseCharge: boolean;
+  rcManualOff: boolean;
   vatOverride: boolean;
   vatExceptionId: string | null;
   vatExceptionCustomText: string | null;
-  viesStatus: 'idle' | 'checking' | 'valid' | 'invalid' | 'not_applicable';
+  viesStatus: 'idle' | 'checking' | 'valid' | 'invalid' | 'unavailable' | 'not_applicable';
+  viesCode: string;
   dueDate: string;
   notes: string;
   items: FormItem[];
   usePaymentSchedule: boolean;
   paymentSchedules: FormSchedule[];
   inputLanguage: 'IT' | 'SL';
+}
+
+// Today as YYYY-MM-DD in local time (toISOString() is UTC, so shortly after
+// midnight it would still return yesterday, i.e. the old year on 1 January).
+function todayLocalISO(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// Year used for invoice numbering: always the year of the invoice date.
+// Returns null for an empty or half-typed date (e.g. "0202-01-01").
+function getInvoiceYear(invoiceDate: string): number | null {
+  const m = /^(20\d{2})-\d{2}-\d{2}$/.exec(invoiceDate);
+  return m ? Number(m[1]) : null;
 }
 
 const BLANK_FORM: ManualForm = {
@@ -135,10 +189,12 @@ const BLANK_FORM: ManualForm = {
   clientId: '',
   vehicleId: '',
   isReverseCharge: false,
+  rcManualOff: false,
   vatOverride: false,
   vatExceptionId: null,
   vatExceptionCustomText: null,
   viesStatus: 'idle',
+  viesCode: '',
   dueDate: '',
   notes: '',
   items: [],
@@ -493,6 +549,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
   // monthly generation
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const { withLock: withMonthlyGenLock } = useActionLock();
   const [generateResults, setGenerateResults] = useState<{
     created: number; skipped: number; errors: number; period: string;
   } | null>(null);
@@ -532,10 +589,16 @@ export default function Invoices({ t, language }: InvoicesProps) {
   const [formPdfLoading, setFormPdfLoading] = useState(false);
   const [invoiceCodes, setInvoiceCodes] = useState<InvoiceCode[]>([]);
   const viesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Incremented to discard the result of a VIES check that is still in flight
+  const viesRequestRef = useRef(0);
+  // Foreign EU client without a VIES answer and without a manual VAT choice
+  const vatUndecided =
+    (form.viesStatus === 'checking' || form.viesStatus === 'unavailable') &&
+    !form.isReverseCharge && !form.rcManualOff && !form.vatOverride;
 
   // inline DDV (VAT) override editing in step 1
   const [vatEditing, setVatEditing] = useState(false);
-  const [vatDraftOverride, setVatDraftOverride] = useState(false);
+  const [vatDraftMode, setVatDraftMode] = useState<'rc' | 'full' | 'zero'>('full');
   const [vatDraftExceptionId, setVatDraftExceptionId] = useState<string | null>(null);
   const [vatDraftCustomText, setVatDraftCustomText] = useState('');
 
@@ -544,6 +607,10 @@ export default function Invoices({ t, language }: InvoicesProps) {
   const [invoiceNumReserved, setInvoiceNumReserved] = useState(false);
   const [reservedInvoiceNum, setReservedInvoiceNum] = useState('');
   const [reservedInvoiceSeq, setReservedInvoiceSeq] = useState(0);
+  const [reservedInvoiceYear, setReservedInvoiceYear] = useState<number | null>(null);
+  const formInvoiceYear = getInvoiceYear(form.invoiceDate);
+  // A reserved number is only valid for the year it was reserved in
+  const hasReservedNum = invoiceNumReserved && reservedInvoiceYear === formInvoiceYear;
 
   // edit mode
   const [editMode, setEditMode] = useState(false);
@@ -557,6 +624,15 @@ export default function Invoices({ t, language }: InvoicesProps) {
   const [reminderTarget, setReminderTarget] = useState<InvoiceRecord | null>(null);
   const [reminderLevelTarget, setReminderLevelTarget] = useState(1);
   const { sendReminder, sending: sendingReminder } = useSendReminder();
+
+  // Keep the button locked if generation was started elsewhere less than a minute ago
+  useEffect(() => {
+    const remaining = monthlyGenLockRemaining();
+    if (remaining === 0) return;
+    setGenerating(true);
+    const timer = setTimeout(() => setGenerating(false), remaining);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Remove spinner arrows from price inputs
   useEffect(() => {
@@ -705,6 +781,10 @@ export default function Invoices({ t, language }: InvoicesProps) {
       toast.error(t('inv.webhook_not_configured'));
       return;
     }
+    // Refresh defaults on open, the tab may have been left open since last month/year
+    setGenMonth(new Date().getMonth() + 1);
+    setGenYear(new Date().getFullYear());
+    setInvoiceDate(todayLocalISO());
     setGenDueDays(settings.payment_due_days ?? 14);
     setGenDueDateMode('default');
     setGenCustomDueDate('');
@@ -712,47 +792,60 @@ export default function Invoices({ t, language }: InvoicesProps) {
   }
 
   async function handleGenerateMonthly() {
-    setGenerating(true);
-    const settings = await getSettings();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
-    try {
-      const response = await fetch(settings.n8n_monthly_webhook_url!, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          month: genMonth,
-          year: genYear,
-          invoice_date: invoiceDate,
-          due_date: genDueDateMode === 'custom' ? genCustomDueDate : genDefaultDueDate,
-          triggered_by: username || 'App',
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (!response.ok) throw new Error(`Webhook error: ${response.status}`);
-      const result = await response.json();
-      setShowGenerateConfirm(false);
-      setGenerateResults({
-        created: result.created || 0,
-        skipped: result.skipped || 0,
-        errors: result.errors || 0,
-        period: result.period || `${MONTHS[genMonth - 1]} ${genYear}`,
-      });
-      await fetchInvoices();
-    } catch (err: unknown) {
-      clearTimeout(timeoutId);
-      if (err instanceof Error && err.name === 'AbortError') {
-        toast.error(
-          'Generiranje traja dlje kot pričakovano. Preveri stran Računi čez minuto. / ' +
-          'La generazione sta impiegando più tempo del previsto. Controlla la pagina Fatture tra un minuto.'
-        );
-      } else {
-        toast.error(t('error.generate_failed'));
+    await withMonthlyGenLock(async () => {
+      if (monthlyGenLockRemaining() > 0) {
+        toast.error(t('inv.generate_in_progress'));
+        return;
       }
-    } finally {
-      setGenerating(false);
-    }
+      markMonthlyGenStarted();
+      const startedAt = Date.now();
+      setGenerating(true);
+      const settings = await getSettings();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 60000);
+      try {
+        const response = await fetch(settings.n8n_monthly_webhook_url!, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            month: genMonth,
+            year: genYear,
+            invoice_date: invoiceDate,
+            due_date: genDueDateMode === 'custom' ? genCustomDueDate : genDefaultDueDate,
+            triggered_by: username || 'App',
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (!response.ok) throw new Error(`Webhook error: ${response.status}`);
+        const result = await response.json();
+        setShowGenerateConfirm(false);
+        setGenerateResults({
+          created: result.created || 0,
+          skipped: result.skipped || 0,
+          errors: result.errors || 0,
+          period: result.period || `${MONTHS[genMonth - 1]} ${genYear}`,
+        });
+        await fetchInvoices();
+      } catch (err: unknown) {
+        clearTimeout(timeoutId);
+        if (err instanceof Error && err.name === 'AbortError') {
+          toast.error(
+            'Generiranje traja dlje kot pričakovano. Preveri stran Računi čez minuto. / ' +
+            'La generazione sta impiegando più tempo del previsto. Controlla la pagina Fatture tra un minuto.'
+          );
+        } else {
+          toast.error(t('error.generate_failed'));
+        }
+      } finally {
+        const elapsed = Date.now() - startedAt;
+        const minLockMs = 60000;
+        if (elapsed < minLockMs) {
+          await new Promise((resolve) => setTimeout(resolve, minLockMs - elapsed));
+        }
+        setGenerating(false);
+      }
+    });
   }
 
 
@@ -1004,23 +1097,25 @@ export default function Invoices({ t, language }: InvoicesProps) {
       });
       if (payErr) { console.error('payments insert error:', payErr); throw payErr; }
 
-      const newStatus = isPartial ? 'sent' : 'paid';
-      const { error: invErr } = await supabase
-        .from('invoices')
-        .update({
-          status: newStatus,
-          paid_at: isPartial ? null : new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', invoice.id);
-      if (invErr) { console.error('invoices update error:', invErr); throw invErr; }
+      // Status from the sum of all payments (null = draft/cancelled, left untouched)
+      const newStatus = await recalculateInvoiceStatus(invoice.id);
+      if (newStatus) {
+        const { error: invErr } = await supabase
+          .from('invoices')
+          .update({
+            paid_at: newStatus === 'paid' ? new Date().toISOString() : null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', invoice.id);
+        if (invErr) { console.error('invoices update error:', invErr); throw invErr; }
 
-      setInvoices((prev) =>
-        prev.map((i) => (i.id === invoice.id ? { ...i, status: newStatus } : i))
-      );
+        setInvoices((prev) =>
+          prev.map((i) => (i.id === invoice.id ? { ...i, status: newStatus } : i))
+        );
+      }
       setMarkPaidTarget(null);
 
-      if (isPartial) {
+      if (newStatus !== 'paid') {
         toast.success('Delno plačilo zabeleženo / Pagamento parziale registrato');
       } else {
         toast.success('Plačilo potrjeno / Pagamento confermato');
@@ -1032,17 +1127,23 @@ export default function Invoices({ t, language }: InvoicesProps) {
 
   // ---- cancel / delete ----
 
+  // Only the invoice with the highest number of its year may be deleted.
+  // Cancelled invoices count too: they keep their number, so moving the
+  // counter below them would issue that number twice.
+  async function isLastInvoiceOfYear(invoice: InvoiceRecord): Promise<boolean> {
+    const { data: lastInvoice } = await supabase
+      .from('invoices')
+      .select('id')
+      .eq('invoice_year', invoice.invoice_year)
+      .order('invoice_sequence', { ascending: false })
+      .limit(1)
+      .single();
+    return lastInvoice?.id === invoice.id;
+  }
+
   async function openCancelModal(invoice: InvoiceRecord) {
     try {
-      const { data: lastInvoice } = await supabase
-        .from('invoices')
-        .select('id')
-        .eq('invoice_year', invoice.invoice_year)
-        .neq('status', 'cancelled')
-        .order('invoice_sequence', { ascending: false })
-        .limit(1)
-        .single();
-      setCancelIsLastInvoice(lastInvoice?.id === invoice.id);
+      setCancelIsLastInvoice(await isLastInvoiceOfYear(invoice));
     } catch {
       setCancelIsLastInvoice(false);
     }
@@ -1053,10 +1154,18 @@ export default function Invoices({ t, language }: InvoicesProps) {
     if (!cancelTarget) return;
     try {
       if (cancelIsLastInvoice) {
+        // A newer invoice may have been created while the dialog was open
+        if (!(await isLastInvoiceOfYear(cancelTarget))) {
+          setCancelIsLastInvoice(false);
+          toast.error(t('inv.delete_not_last'));
+          return;
+        }
         await supabase.from('invoice_items').delete().eq('invoice_id', cancelTarget.id);
         await supabase.from('invoice_payment_schedules').delete().eq('invoice_id', cancelTarget.id);
         await supabase.from('payments').delete().eq('invoice_id', cancelTarget.id);
-        await supabase.from('invoices').delete().eq('id', cancelTarget.id);
+        const { error: deleteError } = await supabase.from('invoices').delete().eq('id', cancelTarget.id);
+        // Never move the counter back if the invoice is still there
+        if (deleteError) throw deleteError;
         await supabase
           .from('invoice_sequences')
           .update({ last_number: cancelTarget.invoice_sequence - 1 })
@@ -1084,8 +1193,19 @@ export default function Invoices({ t, language }: InvoicesProps) {
   async function handleSendReminder() {
     if (!reminderTarget) return;
     try {
-      await sendReminder(reminderTarget.id, reminderLevelTarget, username || 'App');
-      toast.success(t('rem.sent'));
+      const result = await sendReminder(reminderTarget.id, reminderLevelTarget, username || 'App');
+      const { email_status: email, sms_status: sms } = result ?? {};
+      if (email === 'sent' && sms === 'sent') {
+        toast.success(t('rem.sent'));
+      } else if (sms === 'sent' && email === 'failed') {
+        toast(t('rem.sms_only'), { icon: '⚠️', duration: 8000 });
+      } else if (email === 'sent' && sms === 'failed') {
+        toast(t('rem.email_only'), { icon: '⚠️', duration: 8000 });
+      } else if (email === 'failed' && sms === 'failed') {
+        toast.error(t('rem.both_failed'), { duration: 8000 });
+      } else {
+        toast(t('rem.status_unknown'), { icon: '⚠️', duration: 8000 });
+      }
       setReminderTarget(null);
       await fetchAllReminders();
     } catch (err) {
@@ -1098,9 +1218,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
   async function initManualForm() {
     try {
       const settings = await getSettings();
-      const today = new Date().toISOString().split('T')[0];
+      const today = todayLocalISO();
       const dueDate = calculateDueDate(today, settings?.payment_due_days ?? 30);
-      setPeekedInvoiceNum('');
       setInvoiceNumReserved(false);
       setReservedInvoiceNum('');
       setReservedInvoiceSeq(0);
@@ -1109,15 +1228,13 @@ export default function Invoices({ t, language }: InvoicesProps) {
         invoiceNumber: '',
         invoiceDate: today,
         dueDate,
-        servicePeriod: getItalianMonth(new Date().getMonth(), currentYear),
+        servicePeriod: getItalianMonth(new Date().getMonth(), new Date().getFullYear()),
         items: [],
       });
+      setBillingMonth(Number(today.slice(5, 7)));
+      setBillingYear(Number(today.slice(0, 4)));
       setFormStep(1);
       setPdfPreviewUrl(null);
-      // Peek at next number (read-only, does NOT increment the sequence)
-      const { data: peekData } = await supabase
-        .rpc('peek_next_invoice_number', { p_year: new Date().getFullYear() });
-      if (peekData?.[0]) setPeekedInvoiceNum(peekData[0].invoice_number);
       // Fetch invoice codes for autocomplete
       const { data: codes } = await supabase
         .from('invoice_codes')
@@ -1129,17 +1246,34 @@ export default function Invoices({ t, language }: InvoicesProps) {
     }
   }
 
-  async function getAndReserveInvoiceNumber(): Promise<{ number: string; sequence: number } | null> {
-    if (invoiceNumReserved) {
-      return { number: reservedInvoiceNum, sequence: reservedInvoiceSeq };
+  // Peek at next number (read-only, does NOT increment the sequence).
+  // Re-runs when the invoice date moves to a different year.
+  useEffect(() => {
+    if (!showManualForm || editMode) return;
+    setPeekedInvoiceNum('');
+    if (formInvoiceYear === null) return;
+    let stale = false;
+    supabase
+      .rpc('peek_next_invoice_number', { p_year: formInvoiceYear })
+      .then(({ data }) => {
+        if (!stale && data?.[0]) setPeekedInvoiceNum(data[0].invoice_number);
+      });
+    return () => { stale = true; };
+  }, [showManualForm, editMode, formInvoiceYear]);
+
+  async function getAndReserveInvoiceNumber(): Promise<{ number: string; sequence: number; year: number } | null> {
+    if (formInvoiceYear === null) return null;
+    if (hasReservedNum) {
+      return { number: reservedInvoiceNum, sequence: reservedInvoiceSeq, year: formInvoiceYear };
     }
     const { data, error } = await supabase
-      .rpc('get_next_invoice_number', { p_year: new Date().getFullYear() });
+      .rpc('get_next_invoice_number', { p_year: formInvoiceYear });
     if (error || !data?.[0]) return null;
     setReservedInvoiceNum(data[0].invoice_number);
     setReservedInvoiceSeq(data[0].sequence_number);
+    setReservedInvoiceYear(formInvoiceYear);
     setInvoiceNumReserved(true);
-    return { number: data[0].invoice_number, sequence: data[0].sequence_number };
+    return { number: data[0].invoice_number, sequence: data[0].sequence_number, year: formInvoiceYear };
   }
 
   async function loadTemplateForType(
@@ -1179,39 +1313,70 @@ export default function Invoices({ t, language }: InvoicesProps) {
     }));
   }
 
+  function cancelPendingVies() {
+    if (viesTimerRef.current) clearTimeout(viesTimerRef.current);
+    viesRequestRef.current += 1;
+  }
+
+  // Recomputes RC/VAT automatically from the client + VIES rule, always
+  // clearing any manual override (rc_manual_off). `debounce` is used for the
+  // live-typing VIES check triggered on client select; explicit user actions
+  // (choosing "Reverse Charge (automatic)" in the VAT editor) run immediately.
+  function recomputeAutoVat(client: Client, debounce: boolean) {
+    cancelPendingVies();
+    const requestId = viesRequestRef.current;
+    if (client.country !== 'SI' && client.is_vat_payer && client.tax_number) {
+      setForm((f) => ({
+        ...f,
+        viesStatus: 'checking',
+        viesCode: '',
+        rcManualOff: false,
+        vatOverride: false,
+        vatExceptionId: null,
+        vatExceptionCustomText: null,
+      }));
+      const run = async () => {
+        const result = await checkVies(client.tax_number!, client.country!);
+        // Client changed, VAT chosen manually or form closed in the meantime
+        if (requestId !== viesRequestRef.current) return;
+        // No answer from VIES is not "invalid": leave VAT as is and let the user decide
+        if (result.status === 'UNAVAILABLE' && isEuCountry(client.country)) {
+          setForm((f) => ({ ...f, viesStatus: 'unavailable', viesCode: result.code }));
+          return;
+        }
+        setForm((f) => ({
+          ...f,
+          viesStatus: result.valid ? 'valid' : 'invalid',
+          isReverseCharge: shouldUseReverseCharge(client, result.valid),
+        }));
+      };
+      if (debounce) {
+        viesTimerRef.current = setTimeout(run, 500);
+      } else {
+        run();
+      }
+    } else {
+      setForm((f) => ({
+        ...f,
+        viesStatus: 'not_applicable',
+        isReverseCharge: false,
+        rcManualOff: false,
+        vatOverride: false,
+        vatExceptionId: null,
+        vatExceptionCustomText: null,
+      }));
+    }
+  }
+
   function handleClientSelect(clientId: string) {
     const client = clients.find((c) => c.id === clientId);
     if (!client) return;
     const clientVehicles = vehicles.filter((v) => v.client_id === clientId);
     setFilteredVehicles(clientVehicles);
     setClientError(false);
-    setForm((f) => ({ ...f, clientId, vehicleId: '', isReverseCharge: false, vatOverride: false, vatExceptionId: null, vatExceptionCustomText: null, viesStatus: 'idle' }));
+    setForm((f) => ({ ...f, clientId, vehicleId: '', items: f.items.filter((i) => !i.isAutoVehicleLine), isReverseCharge: false, rcManualOff: false, vatOverride: false, vatExceptionId: null, vatExceptionCustomText: null, viesStatus: 'idle' }));
     setVatEditing(false);
-
-    // VIES check
-    if (client.country !== 'SI' && client.is_vat_payer && client.tax_number) {
-      if (viesTimerRef.current) clearTimeout(viesTimerRef.current);
-      setForm((f) => ({ ...f, viesStatus: 'checking' }));
-      viesTimerRef.current = setTimeout(async () => {
-        try {
-          const result = await checkVies(client.tax_number!, client.country!);
-          const rc = shouldUseReverseCharge(client, result.valid);
-          setForm((f) => ({
-            ...f,
-            viesStatus: result.valid ? 'valid' : 'invalid',
-            isReverseCharge: rc,
-            // Reverse charge takes precedence over a manual 0% override.
-            vatOverride: rc ? false : f.vatOverride,
-            vatExceptionId: rc ? null : f.vatExceptionId,
-            vatExceptionCustomText: rc ? null : f.vatExceptionCustomText,
-          }));
-        } catch {
-          setForm((f) => ({ ...f, viesStatus: 'invalid' }));
-        }
-      }, 500);
-    } else {
-      setForm((f) => ({ ...f, viesStatus: 'not_applicable' }));
-    }
+    recomputeAutoVat(client, true);
   }
 
   function handleNextStep1() {
@@ -1221,6 +1386,10 @@ export default function Invoices({ t, language }: InvoicesProps) {
       return;
     }
     setClientError(false);
+    if (vatUndecided) {
+      toast.error(t('inv.vat_undecided_error'));
+      return;
+    }
     setFormStep(2);
   }
 
@@ -1229,9 +1398,12 @@ export default function Invoices({ t, language }: InvoicesProps) {
     if (!vehicle) return;
     setForm((f) => ({ ...f, vehicleId }));
     const client = clients.find((c) => c.id === (vehicle.client_id ?? ''));
-    const items = await loadTemplateForType(
+    const templateItems = await loadTemplateForType(
       form.invoiceType, vehicle, client, form.servicePeriod, form.invoiceDate
     );
+    const items = form.invoiceType === 'monthly_rent'
+      ? templateItems
+      : [...buildVehicleLines(vehicle), ...templateItems];
     setForm((f) => ({ ...f, vehicleId, items }));
   }
 
@@ -1239,9 +1411,12 @@ export default function Invoices({ t, language }: InvoicesProps) {
     setForm((f) => ({ ...f, invoiceType: type }));
     const vehicle = vehicles.find((v) => v.id === form.vehicleId);
     const client = clients.find((c) => c.id === (vehicle?.client_id ?? ''));
-    const items = await loadTemplateForType(
+    const templateItems = await loadTemplateForType(
       type, vehicle, client, form.servicePeriod, form.invoiceDate
     );
+    const items = vehicle && type !== 'monthly_rent'
+      ? [...buildVehicleLines(vehicle), ...templateItems]
+      : templateItems;
     setForm((f) => ({ ...f, invoiceType: type, items }));
   }
 
@@ -1261,19 +1436,27 @@ export default function Invoices({ t, language }: InvoicesProps) {
     const exceptionFull = form.vatOverride
       ? (form.vatExceptionId === VAT_EXCEPTION_CUSTOM_ID
           ? (form.vatExceptionCustomText?.trim() || null)
-          : (VAT_EXCEPTION_TEXTS.find((e) => e.id === form.vatExceptionId)?.full ?? null))
+          : form.vatExceptionId === VAT_EXCEPTION_NONE_ID
+            ? null
+            : (VAT_EXCEPTION_TEXTS.find((e) => e.id === form.vatExceptionId)?.full ?? null))
       : null;
     return {
       subtotal: formTotals.subtotal,
       vat_rate: form.vatOverride ? 0 : (settings?.vat_rate ?? 22),
       vat_amount: formTotals.vatAmount,
       total: formTotals.total,
+      is_reverse_charge: form.isReverseCharge,
+      rc_manual_off: form.rcManualOff,
       vat_override: form.vatOverride,
       vat_exception_text: exceptionFull,
     };
   }
 
   async function goToStep3() {
+    if (vatUndecided) {
+      toast.error(t('inv.vat_undecided_error'));
+      return;
+    }
     setFormStep(3);
     if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
     setPdfPreviewUrl(null);
@@ -1284,8 +1467,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
       const vehicle = vehicles.find((v) => v.id === form.vehicleId) || null;
       const fakeInvoice: InvoiceRecord = {
         id: 'preview',
-        invoice_number: form.invoiceNumber || (invoiceNumReserved ? reservedInvoiceNum : peekedInvoiceNum) || 'BOZZA',
-        invoice_year: currentYear,
+        invoice_number: form.invoiceNumber || (hasReservedNum ? reservedInvoiceNum : peekedInvoiceNum) || 'BOZZA',
+        invoice_year: formInvoiceYear ?? currentYear,
         invoice_sequence: 0,
         invoice_type: form.invoiceType,
         client_id: form.clientId || null,
@@ -1298,7 +1481,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         contract_ref_it: null,
         contract_ref_sl: null,
         ...vatDbFields(settings),
-        is_reverse_charge: form.isReverseCharge,
         vat_exempt_reason: null,
         status: 'draft',
         sent_at: null,
@@ -1346,7 +1528,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
       }
       const invoiceRecord = {
         invoice_number: numData.number,
-        invoice_year: currentYear,
+        invoice_year: numData.year,
         invoice_sequence: numData.sequence,
         invoice_type: form.invoiceType,
         client_id: form.clientId || null,
@@ -1357,7 +1539,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         contract_ref_it: null,
         contract_ref_sl: null,
         ...vatDbFields(settings),
-        is_reverse_charge: form.isReverseCharge,
         status: 'draft',
         language: (() => {
           const cc = clients.find((c) => c.id === form.clientId)?.country?.toUpperCase();
@@ -1424,7 +1605,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
       }
       const invoiceRecord = {
         invoice_number: numData.number,
-        invoice_year: currentYear,
+        invoice_year: numData.year,
         invoice_sequence: numData.sequence,
         invoice_type: form.invoiceType,
         client_id: form.clientId || null,
@@ -1435,7 +1616,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         contract_ref_it: null,
         contract_ref_sl: null,
         ...vatDbFields(settings),
-        is_reverse_charge: form.isReverseCharge,
         status: 'confirmed',
         language: (() => {
           const cc = clients.find((c) => c.id === form.clientId)?.country?.toUpperCase();
@@ -1501,7 +1681,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
       }
       const invoiceRecord = {
         invoice_number: numData.number,
-        invoice_year: currentYear,
+        invoice_year: numData.year,
         invoice_sequence: numData.sequence,
         invoice_type: form.invoiceType,
         client_id: form.clientId || null,
@@ -1512,7 +1692,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         contract_ref_it: null,
         contract_ref_sl: null,
         ...vatDbFields(settings),
-        is_reverse_charge: form.isReverseCharge,
         status: 'confirmed',
         language: (() => {
           const cc = clients.find((c) => c.id === form.clientId)?.country?.toUpperCase();
@@ -1569,13 +1748,14 @@ export default function Invoices({ t, language }: InvoicesProps) {
   }
 
   function closeManualForm() {
+    cancelPendingVies();
     if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
     setPdfPreviewUrl(null);
     setShowManualForm(false);
     setShowLeaveConfirm(false);
     setForm(BLANK_FORM);
     setVatEditing(false);
-    setVatDraftOverride(false);
+    setVatDraftMode('full');
     setVatDraftExceptionId(null);
     setBillingMonth(new Date().getMonth() + 1);
     setBillingYear(new Date().getFullYear());
@@ -1615,15 +1795,17 @@ export default function Invoices({ t, language }: InvoicesProps) {
         clientId: full.client_id || '',
         vehicleId: full.vehicle_id || '',
         isReverseCharge: full.is_reverse_charge,
+        rcManualOff: full.rc_manual_off ?? false,
         vatOverride: full.vat_override ?? false,
         vatExceptionId: full.vat_override
           ? (findVatExceptionByFull(full.vat_exception_text)?.id
-              ?? (full.vat_exception_text ? VAT_EXCEPTION_CUSTOM_ID : null))
+              ?? (full.vat_exception_text ? VAT_EXCEPTION_CUSTOM_ID : VAT_EXCEPTION_NONE_ID))
           : null,
         vatExceptionCustomText: full.vat_override && !findVatExceptionByFull(full.vat_exception_text)
           ? (full.vat_exception_text || null)
           : null,
         viesStatus: 'idle',
+        viesCode: '',
         dueDate: full.due_date || '',
         notes: full.notes || '',
         items: (full.items || []).map((item) => ({
@@ -1643,8 +1825,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
         })),
         inputLanguage: (full as InvoiceRecord & { input_language?: 'IT' | 'SL' }).input_language || 'IT',
       });
-      setBillingMonth(full.billing_month || new Date().getMonth() + 1);
-      setBillingYear(full.billing_year_check || new Date().getFullYear());
+      setBillingMonth(full.billing_month || Number(full.invoice_date.slice(5, 7)));
+      setBillingYear(full.billing_year_check || Number(full.invoice_date.slice(0, 4)));
       setFormStep(2);
       setPdfPreviewUrl(null);
       setShowManualForm(true);
@@ -1665,7 +1847,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
     try {
       const settings = await getFormSettings();
 
-      await supabase.from('invoices').update({
+      const { error: updateError } = await supabase.from('invoices').update({
         invoice_type:     form.invoiceType,
         client_id:        form.clientId || null,
         vehicle_id:       form.vehicleId || null,
@@ -1674,7 +1856,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         due_date:         form.dueDate,
         contract_ref_it:  null,
         contract_ref_sl:  null,
-        is_reverse_charge: form.isReverseCharge,
         ...vatDbFields(settings),
         language:         clients.find((c) => c.id === form.clientId)?.country === 'SI' ? 'sl' : 'it',
         input_language:   form.inputLanguage,
@@ -1683,6 +1864,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
         billing_year_check: billingYear,
         updated_at:       new Date().toISOString(),
       }).eq('id', editingInvoice.id);
+      if (updateError) throw updateError;
 
       await supabase.from('invoice_items').delete().eq('invoice_id', editingInvoice.id);
       await supabase.from('invoice_items').insert(
@@ -1721,7 +1903,6 @@ export default function Invoices({ t, language }: InvoicesProps) {
         due_date: form.dueDate,
         contract_ref_it: null,
         contract_ref_sl: null,
-        is_reverse_charge: form.isReverseCharge,
         ...vatDbFields(settings),
         client: client as Client,
         vehicle: vehicle as Vehicle,
@@ -1749,7 +1930,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
     }
   }
 
-  const years = [currentYear - 1, currentYear, currentYear + 1];
+  const years = [currentYear - 2, currentYear - 1, currentYear, currentYear + 1];
 
   const billingMonths = [
     { value: 1,  it: 'Gennaio',   sl: 'Januar' },
@@ -1766,7 +1947,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
     { value: 12, it: 'Dicembre',  sl: 'December' },
   ];
 
-  const billingYears = [2024, 2025, 2026, 2027, 2028];
+  // Keep the stored year selectable when editing an invoice outside the default range
+  const billingYears = years.includes(billingYear) ? years : [...years, billingYear].sort((a, b) => a - b);
 
   const genDefaultDueDate = useMemo(() => {
     const d = new Date(invoiceDate);
@@ -1774,13 +1956,15 @@ export default function Invoices({ t, language }: InvoicesProps) {
     return d.toISOString().split('T')[0];
   }, [invoiceDate, genDueDays]);
 
-  useEffect(() => {
-    if (form.invoiceDate) {
-      const d = new Date(form.invoiceDate);
-      setBillingMonth(d.getMonth() + 1);
-      setBillingYear(d.getFullYear());
-    }
-  }, [form.invoiceDate]);
+  // New invoice: billing period follows the invoice date. When editing, the
+  // stored billing period is kept (it may differ, e.g. January billed on 31 Dec).
+  function handleInvoiceDateChange(value: string) {
+    setForm((f) => ({ ...f, invoiceDate: value }));
+    const year = getInvoiceYear(value);
+    if (editMode || year === null) return;
+    setBillingMonth(Number(value.slice(5, 7)));
+    setBillingYear(year);
+  }
 
   // ---- render ----
 
@@ -1795,8 +1979,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
             disabled={generating}
             className="btn-secondary text-sm flex items-center gap-1.5"
           >
-            <FileText size={15} />
-            {t('inv.generate_monthly')}
+            {generating ? <span className="spinner w-3.5 h-3.5" /> : <FileText size={15} />}
+            {generating ? t('inv.generating') : t('inv.generate_monthly')}
           </button>
           <button
             onClick={() => { setShowManualForm(true); initManualForm(); }}
@@ -1815,8 +1999,8 @@ export default function Invoices({ t, language }: InvoicesProps) {
           disabled={generating}
           className="btn-secondary text-sm flex items-center gap-1.5 flex-1 justify-center"
         >
-          <FileText size={15} />
-          {t('inv.generate_monthly')}
+          {generating ? <span className="spinner w-3.5 h-3.5" /> : <FileText size={15} />}
+          {generating ? t('inv.generating') : t('inv.generate_monthly')}
         </button>
         <button
           onClick={() => { setShowManualForm(true); initManualForm(); }}
@@ -2505,7 +2689,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
                           display: 'flex',
                           alignItems: 'center',
                         }}>
-                          {invoiceNumReserved ? reservedInvoiceNum : (peekedInvoiceNum || '…')}
+                          {hasReservedNum ? reservedInvoiceNum : (peekedInvoiceNum || '…')}
                         </div>
                       )}
                     </div>
@@ -2514,7 +2698,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
                       <input
                         type="date"
                         value={form.invoiceDate}
-                        onChange={(e) => setForm((f) => ({ ...f, invoiceDate: e.target.value }))}
+                        onChange={(e) => handleInvoiceDateChange(e.target.value)}
                         className="input-field"
                       />
                     </div>
@@ -2647,6 +2831,24 @@ export default function Invoices({ t, language }: InvoicesProps) {
                               <span className="text-amber-600">{t('inv.vies_invalid_vat')}</span>
                             </>
                           )}
+                          {form.viesStatus === 'unavailable' && !form.rcManualOff && !form.vatOverride && (
+                            <div className="flex items-center gap-2 flex-wrap w-full px-2.5 py-2 rounded border border-amber-300 bg-amber-50 text-amber-800">
+                              <AlertTriangle size={14} strokeWidth={1.8} className="flex-shrink-0" />
+                              <span className="flex-1 min-w-[180px]">
+                                {t('inv.vies_unavailable').replace('{code}', form.viesCode)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const client = clients.find((c) => c.id === form.clientId);
+                                  if (client) recomputeAutoVat(client, false);
+                                }}
+                                className="px-2 py-1 rounded border border-amber-300 bg-white font-medium hover:bg-amber-100"
+                              >
+                                {t('inv.vies_retry')}
+                              </button>
+                            </div>
+                          )}
                           {form.viesStatus === 'not_applicable' && (
                             <span className="text-text-muted">{t('inv.vies_domestic')}</span>
                           )}
@@ -2669,24 +2871,27 @@ export default function Invoices({ t, language }: InvoicesProps) {
                       />
                     </div>
                     {/* VAT badge + inline override editor */}
-                    {form.isReverseCharge ? (
-                      // Reverse charge takes precedence — no manual override allowed.
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-1 bg-amber-100 text-amber-700 text-xs font-medium rounded">
-                          {t('inv.reverse_charge')}
-                        </span>
-                        <span className="text-xs text-text-muted">{t('inv.vies_reason_valid')}</span>
-                      </div>
-                    ) : vatEditing ? (
+                    {vatEditing ? (
                       // Inline edit UI (stays in place, no extra modal)
                       <div className="flex flex-col gap-2 p-2.5 rounded border border-accent-soft bg-surface-soft">
-                        {/* Step A — choose VAT % */}
-                        <div className="flex items-center gap-2">
+                        {/* Step A — choose RC / VAT % */}
+                        <div className="flex items-center gap-2 flex-wrap">
                           <button
                             type="button"
-                            onClick={() => { setVatDraftOverride(false); setVatDraftExceptionId(null); }}
+                            onClick={() => { setVatDraftMode('rc'); setVatDraftExceptionId(null); }}
                             className={`px-2.5 py-1 rounded text-xs font-medium border transition-colors ${
-                              !vatDraftOverride
+                              vatDraftMode === 'rc'
+                                ? 'bg-amber-100 text-amber-700 border-amber-300'
+                                : 'bg-white text-text-muted border-accent-soft hover:border-amber-300'
+                            }`}
+                          >
+                            {t('inv.rc_automatic')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setVatDraftMode('full'); setVatDraftExceptionId(null); }}
+                            className={`px-2.5 py-1 rounded text-xs font-medium border transition-colors ${
+                              vatDraftMode === 'full'
                                 ? 'bg-green-100 text-green-700 border-green-300'
                                 : 'bg-white text-text-muted border-accent-soft hover:border-green-300'
                             }`}
@@ -2695,9 +2900,9 @@ export default function Invoices({ t, language }: InvoicesProps) {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setVatDraftOverride(true)}
+                            onClick={() => setVatDraftMode('zero')}
                             className={`px-2.5 py-1 rounded text-xs font-medium border transition-colors ${
-                              vatDraftOverride
+                              vatDraftMode === 'zero'
                                 ? 'bg-amber-100 text-amber-700 border-amber-300'
                                 : 'bg-white text-text-muted border-accent-soft hover:border-amber-300'
                             }`}
@@ -2708,20 +2913,51 @@ export default function Invoices({ t, language }: InvoicesProps) {
                           <button
                             type="button"
                             disabled={
-                              vatDraftOverride &&
+                              vatDraftMode === 'zero' &&
                               (!vatDraftExceptionId ||
                                 (vatDraftExceptionId === VAT_EXCEPTION_CUSTOM_ID && !vatDraftCustomText.trim()))
                             }
                             onClick={() => {
-                              setForm((f) => ({
-                                ...f,
-                                vatOverride: vatDraftOverride,
-                                vatExceptionId: vatDraftOverride ? vatDraftExceptionId : null,
-                                vatExceptionCustomText:
-                                  vatDraftOverride && vatDraftExceptionId === VAT_EXCEPTION_CUSTOM_ID
-                                    ? vatDraftCustomText.trim()
-                                    : null,
-                              }));
+                              if (vatDraftMode === 'rc') {
+                                const client = clients.find((c) => c.id === form.clientId);
+                                if (client) {
+                                  recomputeAutoVat(client, false);
+                                } else {
+                                  setForm((f) => ({
+                                    ...f,
+                                    isReverseCharge: false,
+                                    rcManualOff: false,
+                                    vatOverride: false,
+                                    vatExceptionId: null,
+                                    vatExceptionCustomText: null,
+                                  }));
+                                }
+                              } else if (vatDraftMode === 'full') {
+                                cancelPendingVies();
+                                setForm((f) => ({
+                                  ...f,
+                                  isReverseCharge: false,
+                                  rcManualOff: true,
+                                  viesStatus: f.viesStatus === 'checking' ? 'idle' : f.viesStatus,
+                                  vatOverride: false,
+                                  vatExceptionId: null,
+                                  vatExceptionCustomText: null,
+                                }));
+                              } else {
+                                cancelPendingVies();
+                                setForm((f) => ({
+                                  ...f,
+                                  isReverseCharge: false,
+                                  rcManualOff: true,
+                                  viesStatus: f.viesStatus === 'checking' ? 'idle' : f.viesStatus,
+                                  vatOverride: true,
+                                  vatExceptionId: vatDraftExceptionId,
+                                  vatExceptionCustomText:
+                                    vatDraftExceptionId === VAT_EXCEPTION_CUSTOM_ID
+                                      ? vatDraftCustomText.trim()
+                                      : null,
+                                }));
+                              }
                               setVatEditing(false);
                             }}
                             className="ml-1 p-1 rounded text-green-700 hover:bg-green-100 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -2739,7 +2975,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
                           </button>
                         </div>
                         {/* Step B — choose exception article when 0% */}
-                        {vatDraftOverride && (
+                        {vatDraftMode === 'zero' && (
                           <Select
                             value={vatDraftExceptionId ?? ''}
                             onChange={(v) => setVatDraftExceptionId(v || null)}
@@ -2751,10 +2987,11 @@ export default function Invoices({ t, language }: InvoicesProps) {
                                 label: ex.full,
                               })),
                               { value: VAT_EXCEPTION_CUSTOM_ID, label: '✏️ Vnesi lasten stavek...' },
+                              { value: VAT_EXCEPTION_NONE_ID, label: t('inv.vat_exception_none') },
                             ]}
                           />
                         )}
-                        {vatDraftOverride && vatDraftExceptionId === VAT_EXCEPTION_CUSTOM_ID && (
+                        {vatDraftMode === 'zero' && vatDraftExceptionId === VAT_EXCEPTION_CUSTOM_ID && (
                           <textarea
                             value={vatDraftCustomText}
                             onChange={(e) => setVatDraftCustomText(e.target.value)}
@@ -2762,6 +2999,29 @@ export default function Invoices({ t, language }: InvoicesProps) {
                             placeholder="Vnesite besedilo izjeme DDV..."
                             className="w-full px-3 py-1.5 text-xs border border-accent-muted rounded-10 bg-surface text-text-dark placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-accent focus:border-accent"
                           />
+                        )}
+                      </div>
+                    ) : form.isReverseCharge && !form.rcManualOff ? (
+                      // Automatic reverse charge, with pencil to manually switch to 22%/0%.
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-1 bg-amber-100 text-amber-700 text-xs font-medium rounded">
+                          {t('inv.reverse_charge')}
+                        </span>
+                        <span className="text-xs text-text-muted">{t('inv.vies_reason_valid')}</span>
+                        {form.clientId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVatDraftMode('rc');
+                              setVatDraftExceptionId(form.vatExceptionId);
+                              setVatDraftCustomText(form.vatExceptionCustomText ?? '');
+                              setVatEditing(true);
+                            }}
+                            className="p-1 rounded text-text-muted hover:bg-accent-soft"
+                            title="Uredi DDV"
+                          >
+                            <Pencil size={14} strokeWidth={1.8} />
+                          </button>
                         )}
                       </div>
                     ) : (
@@ -2772,6 +3032,10 @@ export default function Invoices({ t, language }: InvoicesProps) {
                             <span className="px-2 py-1 bg-amber-100 text-amber-700 text-xs font-medium rounded">
                               DDV 0%
                             </span>
+                          ) : vatUndecided ? (
+                            <span className="px-2 py-1 bg-amber-100 text-amber-700 text-xs font-medium rounded">
+                              {t('inv.vat_undecided')}
+                            </span>
                           ) : (
                             <span className="px-2 py-1 bg-green-100 text-green-700 text-xs font-medium rounded">
                               IVA 22%
@@ -2781,7 +3045,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
                             <button
                               type="button"
                               onClick={() => {
-                                setVatDraftOverride(form.vatOverride);
+                                setVatDraftMode(form.vatOverride ? 'zero' : 'full');
                                 setVatDraftExceptionId(form.vatExceptionId);
                                 setVatDraftCustomText(form.vatExceptionCustomText ?? '');
                                 setVatEditing(true);
@@ -2793,7 +3057,7 @@ export default function Invoices({ t, language }: InvoicesProps) {
                             </button>
                           )}
                         </div>
-                        {form.vatOverride && form.vatExceptionId && (
+                        {form.vatOverride && form.vatExceptionId && form.vatExceptionId !== VAT_EXCEPTION_NONE_ID && (
                           <span className="text-xs text-text-muted">
                             {form.vatExceptionId === VAT_EXCEPTION_CUSTOM_ID
                               ? 'Lasten stavek'

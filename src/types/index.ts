@@ -206,6 +206,7 @@ export interface InvoiceRecord {
   vat_amount: number;
   total: number;
   is_reverse_charge: boolean;
+  rc_manual_off?: boolean;
   vat_exempt_reason: string | null;
   vat_override?: boolean;
   vat_exception_text?: string | null;

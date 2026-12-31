@@ -4,44 +4,9 @@ import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import { clientDisplayName } from '../lib/clientHelpers';
 import { formatCurrency } from '../lib/invoiceCalculations';
+import { recalculateInvoiceStatus } from '../lib/invoiceStatus';
 import Modal from '../components/ui/Modal';
 import type { Language, Payment } from '../types';
-
-/**
- * Ponovno izračuna status povezanega računa iz VSEH trenutnih plačil v bazi.
- * Nikoli se ne zanaša na star is_partial flag — vedno sveže iz baze.
- * Preklaplja samo med 'sent' in 'paid'; cancelled/draft računov se ne dotika.
- */
-async function recalculateInvoiceStatus(invoiceId: string) {
-  const { data: invoice, error: invoiceError } = await supabase
-    .from('invoices')
-    .select('status, total')
-    .eq('id', invoiceId)
-    .single();
-
-  if (invoiceError) throw invoiceError;
-  // Varnostna zaščita: cancelled/draft računov ne spreminjamo.
-  if (!invoice || invoice.status === 'cancelled' || invoice.status === 'draft') {
-    return;
-  }
-
-  const { data: payments, error: paymentsError } = await supabase
-    .from('payments')
-    .select('amount')
-    .eq('invoice_id', invoiceId);
-
-  if (paymentsError) throw paymentsError;
-
-  const totalPaid = (payments || []).reduce((sum, p) => sum + (p.amount ?? 0), 0);
-  const newStatus = totalPaid >= invoice.total ? 'paid' : 'sent';
-
-  const { error: updateError } = await supabase
-    .from('invoices')
-    .update({ status: newStatus })
-    .eq('id', invoiceId);
-
-  if (updateError) throw updateError;
-}
 
 interface PaymentsProps {
   t: (key: string) => string;

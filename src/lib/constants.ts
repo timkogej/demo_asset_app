@@ -29,6 +29,10 @@ export const VAT_EXCEPTION_TEXTS: VatExceptionText[] = [
 // Sentinel id for the "enter your own text" option in the VAT exception dropdown.
 export const VAT_EXCEPTION_CUSTOM_ID = 'custom';
 
+// Sentinel id for "no exception sentence — text already in the line items" option.
+// Stores vat_exception_text as NULL (prints no extra line on the PDF).
+export const VAT_EXCEPTION_NONE_ID = 'none';
+
 export function findVatExceptionByFull(full: string | null | undefined): VatExceptionText | undefined {
   if (!full) return undefined;
   return VAT_EXCEPTION_TEXTS.find((e) => e.full === full);

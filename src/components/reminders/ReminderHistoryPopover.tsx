@@ -67,11 +67,11 @@ export default function ReminderHistoryPopover({ reminders, children }: Reminder
                     <span className="text-text-muted">{formatSentAt(r.sent_at)}</span>
                   </div>
                   <div className="flex items-center gap-3 text-text-muted">
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1" title={r.email_status === 'failed' ? r.notes ?? undefined : undefined}>
                       <StatusIcon status={r.email_status} />
                       <span>email {r.email_status === 'sent' ? '✓' : r.email_status === 'failed' ? '✗' : '…'}</span>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1" title={r.sms_status === 'failed' ? r.notes ?? undefined : undefined}>
                       <StatusIcon status={r.sms_status} />
                       <span>SMS {r.sms_status === 'sent' ? '✓' : r.sms_status === 'failed' ? '✗' : '…'}</span>
                     </div>
